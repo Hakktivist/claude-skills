@@ -1,4 +1,6 @@
-# Handoff: <ticket / branch name>
+# Handoff: <ticket>
+
+- Branch: <output of `git branch --show-current`>
 
 > **To every downstream agent (codex reviewers and fixers): this handoff is CONTEXT, not ground truth.**
 > It records what I *intended* and *believe* I did. Verify every claim against the actual diff and code.
@@ -20,8 +22,11 @@ Order by risk. Keep to ≤3 — more passes ≠ better, just noisier.
 - **Concern C — <name>:** ...
 
 ## 4. Deliberate decisions (pre-empt false positives)
-Things a reviewer will likely flag that were on purpose. For each: what + why.
-- <decision> — intentional because <reason>.
+Things a reviewer will likely flag that were on purpose. For each: what + why. Start a line with `User:`
+only if the user said it (copy these from the brief). They also go in the workflow's `userDecisions`, and it won't ask about
+them again.
+- User: <decision> — <reason>.
+- <the builder's own decision> — intentional because <reason>.
 - Accepted bug class: <what must always be true>. Do not report further instances, because <reason>.
 
 ## 5. Known soft spots

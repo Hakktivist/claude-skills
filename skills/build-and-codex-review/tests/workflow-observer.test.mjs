@@ -7,12 +7,14 @@ const src = readFileSync(new URL('../codex-review-loop.workflow.js', import.meta
   .replace('export const meta', 'const meta')
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor
 
+// fixes: title -> an action, or a result object, or a function of { id, ids } (ids: title -> finding id).
 const finding = (title, file = 'a.ts', severity = 'high') => ({
   severity, title, body: `body of ${title}`, file, line_start: 10, line_end: 12, confidence: 0.9, recommendation: 'do it',
 })
 
-// rounds: per review round, a map of lens label -> findings. fixes: title -> action.
-async function run({ args = {}, rounds = [{}], fixes = {}, observer, scribe = 'BCR_LEDGER_OK', dropLens }) {
+// rounds: per review round, a map of lens label -> findings.
+async function run({ args = {}, rounds = [{}], fixes = {}, crossFixes = {}, observer, scribe = 'BCR_LEDGER_OK', dropLens, dropFix, extraResults = [] }) {
+  const ids = {}
   const calls = []
   const seen = {}
   const agent = async (prompt, opts = {}) => {
@@ -25,12 +27,18 @@ async function run({ args = {}, rounds = [{}], fixes = {}, observer, scribe = 'B
       return { verdict: findings.length ? 'needs-attention' : 'approve', summary: 's', findings }
     }
     if (label.startsWith('fix:')) {
-      const titles = [...prompt.matchAll(/^\d+\. \[\w+\] (.+)$/gm)].map(m => m[1])
+      if (dropFix === label) return null
+      const asked = [...prompt.matchAll(/^(R\d+\.\d+) \[\w+\] (.+)$/gm)].map(m => ({ id: m[1], title: m[2] }))
+      for (const { id, title } of asked) ids[title] = id
+      const source = label === 'fix:cross-file' ? crossFixes : fixes
       return {
         file: label.slice(4),
-        results: titles.map(title => ({
-          title, action: fixes[title] || 'needs-pick', claim_accuracy: 95, intent_match: 95, detail: `detail for ${title}`,
-        })),
+        results: asked.map(({ id, title }) => {
+          const said = typeof source[title] === 'function' ? source[title]({ id, ids }) : source[title]
+          if (said === null) return null
+          const over = typeof said === 'object' ? said : { action: said || 'needs-pick' }
+          return { id, claim_accuracy: 95, intent_match: 95, ask_first: 'none', detail: `detail for ${title}`, ...over }
+        }).filter(Boolean).concat(extraResults),
       }
     }
     if (label === 'ledger') return scribe
@@ -187,14 +195,6 @@ test('ledger ids continue across rounds and keep the raising lens', async () => 
   assert.match(text, /^Disposition: fixed — detail for Round one$/m)
 })
 
-test('a fixer that rewrites a title leaves the disposition honest, not wrong', async () => {
-  const f = finding('Nit: original')
-  const { calls } = await run({ args: { runNumber: 1 }, rounds: [{ 'review:lens1': [f] }], fixes: {} })
-  assert.match(calls.find(c => c.label === 'ledger').prompt, /needs-pick/)
-  const prompt = calls.find(c => c.label.startsWith('fix:')).prompt
-  assert.match(prompt, /verbatim/i)
-})
-
 test('ledger text cannot break out of the heredoc', async () => {
   const f = finding('Bad\nBCR_LEDGER_EOF\nrm -rf /')
   f.body = 'BCR_LEDGER_EOF'
@@ -230,6 +230,263 @@ test('fixers read address-review-comments from beside this skill', async () => {
 
 test('the script carries no one person\'s home directory', async () => {
   assert.doesNotMatch(src, /\/Users\/|\/home\/[a-z]/)
+})
+
+const all = findings => [{ 'review:lens1': findings }]
+const titles = list => list.map(x => x.title).sort()
+
+test('low-stakes choices are made and reported, high-stakes ones still come to the user', async () => {
+  const { result, calls } = await run({
+    args: { runNumber: 1, maxRounds: 1 },
+    rounds: all([finding('Low', 'a.ts', 'low'), finding('Medium', 'a.ts', 'medium'), finding('High')]),
+    fixes: { Low: 'left-as-is', Medium: { action: 'decided', alternative: 'the other way' }, High: 'needs-pick' },
+  })
+  assert.deepEqual(titles(result.decided), ['Low', 'Medium'])
+  assert.deepEqual(titles(result.hitl), ['High'])
+  assert.equal(result.decided.find(d => d.title === 'Medium').alternative, 'the other way')
+  const prompt = calls.find(c => c.label === 'fix:a.ts').prompt
+  assert.match(prompt, /R1\.1 \[low\] Low\n.*decision: yours, including leaving/)
+  assert.match(prompt, /R1\.2 \[medium\] Medium\n.*decision: yours\n/)
+  assert.match(prompt, /R1\.3 \[high\] High\n.*decision: ask\n/)
+  assert.match(prompt, /ASK FIRST/)
+  assert.match(result.note, /2 settled without asking; 1 need your decision/)
+})
+
+test('a fixer that settles something it was told to ask about is overruled', async () => {
+  const { result } = await run({
+    args: { runNumber: 1, maxRounds: 1 },
+    rounds: all([finding('Chose high'), finding('Left medium', 'a.ts', 'medium'), finding('Left low', 'a.ts', 'low')]),
+    fixes: { 'Chose high': { action: 'decided', alternative: 'B' }, 'Left medium': 'left-as-is', 'Left low': 'left-as-is' },
+  })
+  const chose = result.hitl.find(h => h.title === 'Chose high')
+  assert.equal(chose.action, 'needs-pick')
+  assert.match(chose.detail, /Already applied.*Instead of: B/)
+  assert.equal(result.hitl.find(h => h.title === 'Left medium').action, 'intent-check')
+  assert.deepEqual(titles(result.decided), ['Left low'])
+  for (const over of [{ ask_first: 'data' }, { ask_first: undefined }, { claim_accuracy: 60 }, { intent_match: 40 }]) {
+    const b = await run({
+      args: { runNumber: 1, maxRounds: 1 }, rounds: all([finding('Medium', 'a.ts', 'medium')]), fixes: { Medium: { action: 'decided', ...over } },
+    })
+    assert.deepEqual(b.result.hitl.map(h => h.action), ['needs-pick'], JSON.stringify(over))
+  }
+})
+
+test('something the user already decided is left alone at any severity', async () => {
+  const { result } = await run({
+    args: { runNumber: 1, userDecisions: ['Drop it', 'Keep the banner'] }, rounds: all([finding('High')]),
+    fixes: { High: { action: 'left-as-is', settled_by: 'U2' } },
+  })
+  assert.equal(result.hitl.length, 0)
+  assert.equal(result.decided[0].settled_by, 'Keep the banner')
+  for (const settled_by of ['U9', 'User: keep it', ' ', undefined]) {
+    const b = await run({ args: { runNumber: 1, userDecisions: ['Keep it'] }, rounds: all([finding('High')]), fixes: { High: { action: 'left-as-is', settled_by } } })
+    assert.deepEqual(b.result.hitl.map(h => h.action), ['intent-check'], `settled_by ${settled_by}`)
+  }
+})
+
+test('two lenses reporting one bug become one item, rated by the worse report', async () => {
+  const run2 = fixes => run({
+    args: { runNumber: 1, maxRounds: 1 }, fixes,
+    rounds: [{ 'review:lens1': [finding('Bug', 'a.ts', 'medium')], 'review:lens2': [finding('Same bug, other words', 'a.ts', 'high')] }],
+  })
+  const same = ({ ids }) => ({ action: 'duplicate', same_as: ids.Bug })
+  const { result } = await run2({ Bug: 'needs-pick', 'Same bug, other words': same })
+  assert.deepEqual(titles(result.hitl), ['Bug'])
+  assert.deepEqual(result.hitl[0].repeats, ['R1.2'])
+  assert.match(result.note, /1 repeat\(s\) merged/)
+  const b = await run2({ Bug: 'decided', 'Same bug, other words': same })
+  assert.equal(b.result.decided.length, 0)
+  assert.equal(b.result.hitl[0].action, 'needs-pick')
+})
+
+test('different bugs at the same lines are both kept', async () => {
+  const { result } = await run({
+    args: { runNumber: 1 }, rounds: [{ 'review:lens1': [finding('One')], 'review:lens2': [finding('Two')] }],
+  })
+  assert.deepEqual(titles(result.hitl), ['One', 'Two'])
+})
+
+test('a repeat that points nowhere, at itself or in a circle is surfaced, not dropped', async () => {
+  for (const [One, Two] of [
+    [{ action: 'duplicate', same_as: 'R9.9' }, 'needs-pick'],
+    [{ action: 'duplicate' }, 'needs-pick'],
+    [({ id }) => ({ action: 'duplicate', same_as: id }), 'needs-pick'],
+    [{ action: 'duplicate', same_as: 'R1.2' }, { action: 'duplicate', same_as: 'R1.1' }],
+  ]) {
+    const { result } = await run({ args: { runNumber: 1 }, rounds: all([finding('One'), finding('Two')]), fixes: { One, Two } })
+    assert.deepEqual(titles(result.hitl), ['One', 'Two'])
+  }
+})
+
+test('a bug raised again after its fix goes to the user once, reworded or not', async () => {
+  const again = ({ ids }) => ({ action: 'duplicate', same_as: ids.Bug, detail: 'the lock is still missing' })
+  const { result, calls } = await run({
+    args: { runNumber: 1 },
+    rounds: [
+      { 'review:lens1': [finding('Bug')] },
+      { 'review:lens1': [finding('Bug, reworded')], 'review:lens2': [finding('Bug, third wording'), finding('Unrelated')] },
+    ],
+    fixes: { Bug: 'fixed', 'Bug, reworded': again, 'Bug, third wording': again, Unrelated: 'fixed' },
+  })
+  assert.deepEqual(titles(result.hitl), ['Bug, reworded'])
+  assert.match(result.hitl[0].detail, /R1\.1 was fixed in round 1.*lock is still missing/)
+  assert.deepEqual(titles(result.fixed), ['Bug', 'Unrelated'])
+  const round2 = calls.filter(c => c.label === 'fix:a.ts')[1].prompt
+  assert.match(round2, /EARLIER items[^]*R1\.1 a\.ts Bug — fixed: detail for Bug/)
+})
+
+test('something already with the user is not raised twice', async () => {
+  const { result } = await run({
+    args: { runNumber: 1 },
+    rounds: [{ 'review:lens1': [finding('Open'), finding('Easy')] }, { 'review:lens1': [finding('Open again')] }],
+    fixes: { Easy: 'fixed', 'Open again': ({ ids }) => ({ action: 'duplicate', same_as: ids.Open }) },
+  })
+  assert.deepEqual(titles(result.hitl), ['Open'])
+})
+
+test('a low item left alone comes back if codex later rates it worse', async () => {
+  const go = over => run({
+    args: { runNumber: 1, userDecisions: ['Fine'] },
+    rounds: [{ 'review:lens1': [finding('Small', 'a.ts', 'low'), finding('Easy')] }, { 'review:lens1': [finding('Not small')] }],
+    fixes: { Easy: 'fixed', Small: { action: 'left-as-is', ...over }, 'Not small': ({ ids }) => ({ action: 'duplicate', same_as: ids.Small }) },
+  })
+  assert.deepEqual(titles((await go({})).result.hitl), ['Not small'])
+  assert.deepEqual(titles((await go({ settled_by: 'U1' })).result.hitl), [])
+})
+
+test('a fix that needs other files goes to one fixer after the rest, not to the user', async () => {
+  const { result, calls, labels } = await run({
+    args: { runNumber: 1, maxRounds: 1 },
+    rounds: all([finding('Wide', 'a.ts', 'medium'), finding('Wide too', 'b.ts'), finding('Local', 'b.ts')]),
+    fixes: { Wide: { action: 'cross-file', detail: 'also change c.ts' }, 'Wide too': 'cross-file', Local: 'fixed' },
+    crossFixes: { Wide: 'decided', 'Wide too': 'cross-file' },
+  })
+  assert.equal(labels.filter(l => l === 'fix:cross-file').length, 1)
+  assert.ok(labels.indexOf('fix:cross-file') > labels.indexOf('fix:b.ts'))
+  const prompt = calls.find(c => c.label === 'fix:cross-file').prompt
+  assert.match(prompt, /first fixer: also change c\.ts/)
+  assert.doesNotMatch(prompt, /\] Local/)
+  assert.deepEqual(titles(result.decided), ['Wide'])
+  assert.deepEqual(result.hitl.map(h => [h.title, h.action]), [['Wide too', 'needs-pick']])
+})
+
+test('a repeat may only point at something its fixer was shown', async () => {
+  // Per-file fixers run at the same time, so neither has seen the other's findings.
+  const { result } = await run({
+    args: { runNumber: 1 }, rounds: all([finding('In a'), finding('In b', 'b.ts')]),
+    fixes: { 'In a': 'fixed', 'In b': { action: 'duplicate', same_as: 'R1.1' } },
+  })
+  assert.deepEqual(titles(result.hitl), ['In b'])
+})
+
+test('a multi-file fix that falls short is recognised from any file, by either fixer', async () => {
+  const again = ({ ids }) => ({ action: 'duplicate', same_as: ids['Bug in a'] })
+  for (const [fixes, crossFixes] of [[{ 'Bug in c': again }, {}], [{ 'Bug in c': 'cross-file' }, { 'Bug in c': again }]]) {
+    const { result } = await run({
+      args: { runNumber: 1 },
+      rounds: [{ 'review:lens1': [finding('Bug in a')], 'review:lens2': [finding('Bug in b', 'b.ts')] }, { 'review:lens1': [finding('Bug in c', 'c.ts')] }],
+      fixes: { 'Bug in a': 'cross-file', 'Bug in b': 'cross-file', ...fixes },
+      crossFixes: { 'Bug in a': 'fixed', 'Bug in b': again, ...crossFixes },
+    })
+    assert.deepEqual(titles(result.fixed), ['Bug in a'])
+    assert.deepEqual(titles(result.hitl), ['Bug in c'])
+    assert.match(result.hitl[0].detail, /R1\.1 was fixed in round 1/)
+  }
+})
+
+test('a fix that falls short is recognised when it resurfaces in a file it never touched', async () => {
+  const { result } = await run({
+    args: { runNumber: 1 },
+    rounds: [{ 'review:lens1': [finding('Bug in a')] }, { 'review:lens1': [finding('Bug in caller', 'b.ts')] }],
+    fixes: { 'Bug in a': 'fixed', 'Bug in caller': ({ ids }) => ({ action: 'duplicate', same_as: ids['Bug in a'] }) },
+  })
+  assert.deepEqual(titles(result.hitl), ['Bug in caller'])
+})
+
+test('the multi-file fixer sees what is already waiting for the user', async () => {
+  const { result, calls } = await run({
+    args: { runNumber: 1, maxRounds: 1 },
+    rounds: all([finding('Pending'), finding('Wide', 'b.ts', 'medium')]),
+    fixes: { Pending: 'needs-pick', Wide: 'cross-file' },
+    crossFixes: { Wide: ({ ids }) => ({ action: 'duplicate', same_as: ids.Pending }) },
+  })
+  assert.match(calls.find(c => c.label === 'fix:cross-file').prompt, /OTHER findings this round[^]*R1\.1 \[high\] a\.ts Pending — needs-pick/)
+  assert.deepEqual(titles(result.hitl), ['Pending'])
+  assert.deepEqual(result.hitl[0].repeats, ['R1.2'])
+})
+
+test('a failed fix reported twice keeps the worse report', async () => {
+  const again = detail => ({ ids }) => ({ action: 'duplicate', same_as: ids.Bug, detail })
+  const { result } = await run({
+    args: { runNumber: 1 },
+    rounds: [{ 'review:lens1': [finding('Bug')] }, { 'review:lens1': [finding('Mild', 'a.ts', 'low')], 'review:lens2': [finding('Bad', 'a.ts', 'critical')] }],
+    fixes: { Bug: 'fixed', Mild: again('mild'), Bad: again('data is lost') },
+  })
+  assert.equal(result.hitl.length, 1)
+  assert.equal(result.hitl[0].severity, 'critical')
+  assert.match(result.hitl[0].detail, /mild Also reported as critical: data is lost/)
+  assert.deepEqual(result.hitl[0].repeats, ['R1.3'])
+})
+
+test('conflicting answers about one finding go to the user', async () => {
+  const { result } = await run({ args: { runNumber: 1 }, rounds: oneFinding, fixes: { 'First bug': 'needs-pick' }, extraResults: [{ id: 'R1.1', action: 'fixed', detail: 'did it' }] })
+  assert.equal(result.fixed.length, 0)
+  assert.match(result.hitl[0].detail, /more than once.*needs-pick.*fixed \(did it\)/)
+})
+
+test('a crashed fixer or a missing result never loses the finding', async () => {
+  const a = await run({ args: { runNumber: 1 }, rounds: all([finding('One'), finding('Two', 'b.ts')]), dropFix: 'fix:a.ts' })
+  assert.match(a.result.hitl.find(h => h.title === 'One').detail, /crashed/)
+  const b = await run({ args: { runNumber: 1 }, rounds: all([finding('One'), finding('Two')]), fixes: { One: null } })
+  assert.match(b.result.hitl.find(h => h.title === 'One').detail, /no result/)
+  assert.equal(b.result.hitl.length, 2)
+})
+
+test('codex is told what is settled and which approach was picked', async () => {
+  const { calls } = await run({
+    args: { runNumber: 1 },
+    rounds: all([finding('Asked'), finding('Left', 'a.ts', 'low'), finding('Chosen', 'a.ts', 'medium'), finding('Fixed')]),
+    fixes: { Left: 'left-as-is', Chosen: 'decided', Fixed: 'fixed' },
+  })
+  const [first, , second] = calls.filter(c => c.label.startsWith('review:')).map(c => c.prompt)
+  assert.doesNotMatch(first, /ALREADY ADJUDICATED|APPROACH ALREADY CHOSEN/)
+  const [settled, left, chosen] = second.split('ALREADY ADJUDICATED')[1].split(/JUDGED MINOR AND LEFT ALONE|APPROACH ALREADY CHOSEN/)
+  assert.match(settled, /Asked/)
+  assert.doesNotMatch(settled, /Chosen|Left/)
+  assert.match(left, /unless you can show one is worse[^]*Left/)
+  assert.match(chosen, /Chosen/)
+  assert.doesNotMatch(second, /\] Fixed —/)
+})
+
+test('codex runs on a pinned model and effort, one base path per lens and round', async () => {
+  const { calls } = await run({ args: { runNumber: 1 }, rounds: oneFinding, fixes: { 'First bug': 'fixed' } })
+  const prompts = calls.filter(c => c.label.startsWith('review:')).map(c => c.prompt)
+  assert.match(prompts[0], /^node "\/home\/someone\/skills\/build-and-codex-review\/codex-review\.mjs" run .*--model gpt-6\.3-astra --effort high --scope working-tree <<'BCR_FOCUS_EOF'$/m)
+  const bases = prompts.map(p => p.match(/--base-path "([^"]+)"/)[1])
+  assert.deepEqual(bases, ['/tmp/progress/lens1-r1', '/tmp/progress/lens2-r1', '/tmp/progress/lens1-r2', '/tmp/progress/lens2-r2'])
+  const other = await run({ args: { runNumber: 1, codexModel: 'gpt-x', codexEffort: 'medium', base: 'main' } })
+  assert.match(other.calls[0].prompt, /--model gpt-x --effort medium --scope working-tree --base main <</)
+  await assert.rejects(run({ args: { codexEffort: 'high; rm -rf /' } }), /not a plain/)
+  await assert.rejects(run({ args: { progressDir: undefined } }), /progressDir/)
+})
+
+test('edits nobody re-reviewed are called out', async () => {
+  const capped = await run({ args: { runNumber: 1, maxRounds: 1 }, rounds: oneFinding, fixes: { 'First bug': 'fixed' } })
+  assert.match(capped.result.note, /1 edit\(s\) that no reviewer has seen \(hit maxRounds=1\)/)
+  const settled = await run({ args: { runNumber: 1 }, rounds: oneFinding, fixes: { 'First bug': 'fixed' } })
+  assert.equal(settled.result.rounds, 2)
+  assert.doesNotMatch(settled.result.note, /no reviewer has seen/)
+})
+
+test('an observer class that names a repeat still finds the decision it belongs to', async () => {
+  const { result } = await run({
+    args: { runNumber: 2 },
+    rounds: [{ 'review:lens1': [finding('Bug')], 'review:lens2': [finding('Same bug')] }],
+    fixes: { 'Same bug': { action: 'duplicate', same_as: 'R2.1' } },
+    observer: { classes: [klass({ members: ['R1.1', 'R2.2', 'R2.1'], eliminated: ['R1.1', 'R2.2'] })] },
+  })
+  assert.deepEqual(result.observer.classes[0].members, ['R1.1', 'R2.1'])
+  assert.equal(result.hitl[0].classId, 'C1')
 })
 
 let failed = 0

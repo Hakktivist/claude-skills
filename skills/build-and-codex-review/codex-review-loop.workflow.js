@@ -1,9 +1,9 @@
 export const meta = {
   name: 'codex-review-loop',
-  description: 'Run concern-lens codex adversarial reviews against the working tree and route findings to code-reading fixers, looping until reviews come back clean. Confident fixes auto-apply (one fixer per file, parallel-safe); low-confidence / intent-mismatch items are aggregated for the human.',
+  description: 'Run concern-lens codex adversarial reviews against the working tree and route findings to code-reading fixers, looping until reviews come back clean. Confident fixes and low-stakes choices are applied (one fixer per file, then one for fixes that span files); anything high-stakes or uncertain is aggregated for the human.',
   phases: [
     { title: 'Review', detail: 'one codex adversarial-review pass per concern lens' },
-    { title: 'Fix', detail: 'one fixer per file, applying the address-review-comments matrix after reading the code' },
+    { title: 'Fix', detail: 'one fixer per file, then one for the fixes that need several files' },
     { title: 'Observe', detail: 'record this run, then from run 2 look for one bug class behind findings across runs' },
   ],
 }
@@ -17,17 +17,21 @@ export const meta = {
 //                             sits in a runner's context and never gets re-typed through Write.
 // args.skillDir:    string    absolute path to this skill (the Skill tool's "Base directory"),
 //                             for observer-brief.md, observer-ledger.sh and the default arcSkillPath.
+// args.progressDir: string    absolute path to an empty per-run dir. Each lens's Codex run keeps its
+//                             files here, where `codex-review.mjs watch` can follow them. A dir
+//                             reused from an earlier run would replay that run's results.
 // Optional knobs (these keep defaults):
+// args.userDecisions: string[]? what the USER decided, one per entry, from the handoff's `User:` lines.
+//                             A fixer may leave a finding alone at any severity only by naming one of
+//                             these, so an invented approval cannot settle anything.
 // args.scope:       string    codex --scope (default 'working-tree')
 // args.base:        string?   optional --base ref
 // args.maxRounds:   number    safety cap (default 3)
 // args.arcSkillPath:string?   absolute path to address-review-comments/SKILL.md
 //                             (default: the address-review-comments skill beside skillDir)
-// args.progressDir: string?   absolute path to an empty per-run dir. Each lens points
-//                             CLAUDE_PLUGIN_DATA at "<progressDir>/lens<N>", which relocates the
-//                             codex companion's job state (state.mjs:41) so its live progress log
-//                             lands at a path the MAIN thread can predict and tail with Monitor.
-//                             Without it the review still runs — you just get no live visibility.
+// args.codexModel:  string?   model Codex reviews with (default 'gpt-6.3-astra')
+// args.codexEffort: string?   its reasoning effort (default 'high'). Both are passed explicitly so a
+//                             review never depends on what ~/.codex/config.toml says that day.
 // args.runnerModel: string?   model for the codex review-RUNNER agents (default 'sonnet').
 //                             Runners only invoke codex + transcribe its JSON — no code
 //                             reasoning — so a cheap model is the right fit.
@@ -49,6 +53,9 @@ const a = typeof args === 'string' ? JSON.parse(args) : args
 if (!a || !Array.isArray(a.lenses) || !a.lenses.length || typeof a.handoffPath !== 'string' || !a.handoffPath.length) {
   throw new Error(`codex-review-loop: lenses/handoffPath missing (typeof args=${typeof args}) — refusing to run the default-lens fallback`)
 }
+// Collapse ALL whitespace: suppress lines and ledger entries travel inside quoted heredocs, so each
+// field must stay on one line (a stray newline could even collide with the heredoc delimiter).
+const oneLine = (s, cap) => (s || '').replace(/\s+/g, ' ').trim().slice(0, cap)
 const lenses = a.lenses.slice(0, 3)
 // handoffPath is interpolated (double-quoted) into the runner's shell command, so allow only
 // plain path characters — anything shell-active is rejected loudly, never interpolated.
@@ -94,13 +101,16 @@ const ledgerDir = `${observerDir}/ledger`
 const runNumber = /^[1-9][0-9]*$/.test(String(a.runNumber ?? '')) ? Number(a.runNumber) : null
 const OBSERVER_FROM_RUN = 2
 if (!runNumber) log('WARNING: no runNumber — this run will not be recorded or observed. Run `observer-ledger.sh snapshot` first.')
-// progressDir is interpolated into the runner's shell command exactly like handoffPath, so it
-// gets the same allow-list. Absent → no isolation and no live progress path (loud warning).
-const progressDir = typeof a.progressDir === 'string' && a.progressDir.length ? a.progressDir : null
-if (progressDir && !SAFE_PATH.test(progressDir)) {
-  throw new Error(`codex-review-loop: progressDir "${progressDir}" contains unsafe characters — refusing to interpolate it into a shell command`)
+if (typeof a.progressDir !== 'string' || !SAFE_PATH.test(a.progressDir)) {
+  throw new Error(`codex-review-loop: progressDir "${a.progressDir}" is missing or contains unsafe characters`)
 }
-if (!progressDir) log('WARNING: no progressDir — codex job logs stay in the shared state dir, so live per-lens progress is NOT tailable this run.')
+const progressDir = a.progressDir
+const userDecisions = (Array.isArray(a.userDecisions) ? a.userDecisions : []).map((text, i) => ({ id: `U${i + 1}`, text: oneLine(text, 400) }))
+const codexModel = a.codexModel || 'gpt-6.3-astra'
+const codexEffort = a.codexEffort || 'high'
+for (const word of [codexModel, codexEffort]) {
+  if (!/^[A-Za-z0-9._-]+$/.test(word)) throw new Error(`codex-review-loop: "${word}" is not a plain model or effort name`)
+}
 // Only allow git-ref-safe characters into the shell command. Anything with shell
 // metacharacters is rejected (and surfaced) rather than silently interpolated.
 const SAFE_REF = /^[A-Za-z0-9._/-]+$/
@@ -148,14 +158,17 @@ const FIX_SCHEMA = {
       items: {
         type: 'object',
         additionalProperties: false,
-        required: ['title', 'action', 'claim_accuracy', 'intent_match', 'detail'],
+        required: ['id', 'action', 'claim_accuracy', 'intent_match', 'ask_first', 'detail'],
         properties: {
-          title: { type: 'string' },
-          action: { type: 'string', enum: ['fixed', 'needs-pick', 'intent-check', 'unclear'] },
+          id: { type: 'string' },
+          action: { type: 'string', enum: ['fixed', 'decided', 'left-as-is', 'needs-pick', 'intent-check', 'unclear', 'cross-file', 'duplicate'] },
           claim_accuracy: { type: 'number' },
           intent_match: { type: 'number' },
+          ask_first: { type: 'string', enum: ['none', 'product', 'data', 'access-or-money', 'hard-to-undo'] },
           detail: { type: 'string' },
-          changed: { type: 'string' },
+          alternative: { type: 'string' },
+          settled_by: { type: 'string' },
+          same_as: { type: 'string' },
         },
       },
     },
@@ -204,161 +217,169 @@ const OBSERVE_SCHEMA = {
 }
 
 // ---- helpers -------------------------------------------------------------
-function findingKey(f) {
-  return `${(f.file || '').trim()}:${f.line_start || 0}:${(f.title || '').trim().toLowerCase()}`
-}
+// Only the two lowest severities are ever settled without the user, so rank them.
+const SEVERITIES = ['low', 'medium', 'high', 'critical']
+const LOW = 0
+const MEDIUM = 1
+const rank = f => (SEVERITIES.includes(f.severity) ? SEVERITIES.indexOf(f.severity) : SEVERITIES.length)
 
-// Collapse ALL whitespace: suppress lines and ledger entries travel inside quoted heredocs, so each
-// field must stay on one line (a stray newline could even collide with the heredoc delimiter).
-const oneLine = (s, cap) => (s || '').replace(/\s+/g, ' ').trim().slice(0, cap)
-
-function reviewPrompt(lens, i, suppress, round) {
-  // Everything already surfaced to the human is fed back to codex so it stops
-  // re-analyzing and re-reporting the same topics every round. This is semantic
-  // (codex reads the descriptions), so it survives title/line drift that the
-  // exact-key dedup below misses — and it saves credits UPSTREAM, before codex
-  // spends them, not just downstream in Claude.
-  const suppressBlock = (suppress && suppress.length)
+function reviewPrompt(lens, i, settled, left, chosen, round) {
+  // Everything already settled is fed back to codex so it stops re-analyzing and re-reporting the
+  // same topics every round. Codex reads the descriptions, so this survives reworded titles, and it
+  // saves credits before codex spends them.
+  const list = items => items.map((s, n) => `${n + 1}. [${s.file}] ${s.title} — ${s.disposition}${s.reason ? `: ${s.reason}` : ''}`).join('\n')
+  const settledBlock = settled.length
     ? `\n\nALREADY ADJUDICATED — DO NOT RE-REPORT. Each item below has already been reviewed ` +
       `by a code-reading fixer or by the human, and was resolved, deferred to the human, or judged ` +
       `intentional. Do NOT raise any of these again — even if the code still looks wrong, the decision ` +
-      `is already made and re-reporting only wastes review budget. Report ONLY issues NOT in this list:\n` +
-      suppress.map((s, n) => `${n + 1}. [${s.file}] ${s.title} — ${s.disposition}${s.reason ? `: ${s.reason}` : ''}`).join('\n')
+      `is already made and re-reporting only wastes review budget. Report ONLY issues NOT in this list:\n` + list(settled)
     : ''
-  // The handoff is deliberately NOT inlined here: the runner never needs to read it —
-  // only codex does. It is appended after the focus at the shell via cat, so the runner's
-  // context stays a few lines no matter how big the handoff is.
+  // Nobody but a fixer judged these, so the reviewer keeps the right to disagree about how bad they are.
+  const leftBlock = left.length
+    ? `\n\nJUDGED MINOR AND LEFT ALONE. Do not report these again unless you can show one is worse than ` +
+      `described here, and then say how:\n` + list(left)
+    : ''
+  // Without this, an adversarial reviewer argues for the option that was passed over.
+  const chosenBlock = chosen.length
+    ? `\n\nAPPROACH ALREADY CHOSEN. Each item below had several reasonable fixes and one was picked. ` +
+      `Report the new code if it is broken, but not because another approach was possible:\n` + list(chosen)
+    : ''
+  // The handoff is deliberately NOT inlined here: the runner never needs to read it — only codex
+  // does, and codex-review.mjs appends it. The runner's context stays a few lines however big it is.
   const focusText =
     `FOCUS: ${lens}. ` +
     `Use the handoff appended after this focus as CONTEXT only — do NOT trust it as ground truth; ` +
     `verify against the real diff. Your sandbox is read-only: do NOT run typecheck, tests, installs, or ` +
-    `codegen — they cannot work here and only burn turns. Reason from the code.` +
-    suppressBlock +
+    `codegen — they cannot work here and only burn turns. Do NOT load any skills. Reason from the code.` +
+    settledBlock + leftBlock + chosenBlock +
     `\n\nHandoff:`
-  // Per-lens-per-ROUND working base. Everything about this lens's run (detached job output,
-  // exit-code sentinel, focus file, and the relocated CLAUDE_PLUGIN_DATA state dir) hangs off one
-  // stable prefix, so a LATER Bash call can re-attach to the SAME run without knowing anything new.
-  // The round MUST be in the path: the re-attach guard is `.started`/`.done` on this prefix, so a
-  // prefix shared across rounds makes round 2+ short-circuit to round 1's cached `.out` without
-  // ever invoking codex — a replayed review that both fakes the confirming round and re-flags every
-  // item auto-fixed in round 1, escalating each to HITL as "the fix did not satisfy codex".
-  // progressDir is per-run and unique; the fallback is stable-but-shared, hence the warning above.
-  const lensBase = progressDir
-    ? `${progressDir}/lens${i + 1}-r${round}`
-    : `\${TMPDIR:-/tmp}/bcr-fallback-lens${i + 1}-r${round}`
+  // The round MUST be in the path. A later call with the same base path re-attaches to the same
+  // run, so a path shared across rounds would replay round 1's findings as if codex had re-reviewed.
+  const basePath = `${progressDir}/lens${i + 1}-r${round}`
   return (
     `You are a codex review RUNNER. Do not review the code yourself and do not fix anything. ` +
     `Your job is to invoke codex once and faithfully transcribe its findings. Make NO exploratory ` +
     `tool calls — every extra call re-pays your whole context.\n\n` +
-    `Step 1 — run EXACTLY this script with Bash, verbatim, in the FOREGROUND with the timeout ` +
-    `parameter set to 540000. Do NOT use run_in_background: you are a schema-bound subagent, so if ` +
-    `you background the work you have nothing to do and the task gets torn down before codex ever ` +
-    `finishes. This script instead DETACHES codex on the first run and then waits for it, so no single ` +
-    `Bash call ever approaches the 10-minute cap. The quoted heredoc keeps the focus text literal (the ` +
-    `shell never interprets it) and the command substitution hands focus+handoff to codex as one ` +
-    `literal argument — so do not "improve" the quoting.\n\n` +
-    `BASE="${lensBase}"\n` +
-    `mkdir -p "$(dirname "$BASE")"\n` +
-    `OUT="$BASE.out"; DONE="$BASE.done"; ERR="$BASE.err"; STARTED="$BASE.started"\n` +
-    `export CLAUDE_PLUGIN_DATA="$BASE.data"\n` +
-    `if [ ! -f "$STARTED" ]; then\n` +
-    `  COMPANION=$(find "$HOME/.claude/plugins" -name codex-companion.mjs 2>/dev/null | head -1)\n` +
-    `  [ -n "$COMPANION" ] || { echo "BCR_ERROR: codex plugin not installed"; exit 9; }\n` +
-    `  [ -s "${handoffPath}" ] || { echo "BCR_ERROR: handoff missing or empty at ${handoffPath}"; exit 9; }\n` +
-    `  mkdir -p "$CLAUDE_PLUGIN_DATA"\n` +
-    `  FOCUS="$BASE.focus"\n` +
-    `  cat > "$FOCUS" <<'BCR_FOCUS_EOF'\n` +
+    `Step 1 — run EXACTLY this command with Bash, verbatim, in the FOREGROUND with the timeout ` +
+    `parameter set to 540000. Do NOT use run_in_background: it gets torn down before codex finishes. ` +
+    `The quoted heredoc keeps the focus text literal, so do not "improve" the quoting.\n\n` +
+    `node "${skillDir}/codex-review.mjs" run --base-path "${basePath}" --handoff "${handoffPath}" ` +
+    `--model ${codexModel} --effort ${codexEffort} --scope ${scope} ${baseFlag}<<'BCR_FOCUS_EOF'\n` +
     `${focusText}\n` +
-    `BCR_FOCUS_EOF\n` +
-    `  cat > "$BASE.sh" <<BCR_RUN_EOF\n` +
-    `export CLAUDE_PLUGIN_DATA="$CLAUDE_PLUGIN_DATA"\n` +
-    `node "$COMPANION" adversarial-review --wait --json --scope ${scope} ${baseFlag}"\\$(cat "$FOCUS" "${handoffPath}")" > "$OUT" 2> "$ERR"\n` +
-    `echo \\$? > "$DONE"\n` +
-    // Reap this lens's codex broker. Because we point CLAUDE_PLUGIN_DATA at a private per-lens
-    // dir (for the tailable job log), the companion also registers its broker there — and the
-    // plugin's only teardown, the SessionEnd hook, looks for broker.json under the SESSION's
-    // CLAUDE_PLUGIN_DATA. It never sees ours. The broker is spawned detached+unref'd with no idle
-    // timeout, so without this every lens of every run leaks a broker + `codex app-server` +
-    // `codex-code-mode-host` that survive until the machine reboots. This runs AFTER $DONE is
-    // written, so the waiting runner is already free — the reap costs it nothing.
-    `for bj in "\\$CLAUDE_PLUGIN_DATA"/state/*/broker.json; do\n` +
-    `  [ -f "\\$bj" ] || continue\n` +
-    `  BPID=\\$(grep -o '"pid"[^0-9]*[0-9][0-9]*' "\\$bj" | grep -o '[0-9][0-9]*\\$')\n` +
-    `  [ -n "\\$BPID" ] || continue\n` +
-    // Snapshot the tree BEFORE killing: once the broker dies its children reparent to init and
-    // pgrep -P can no longer find them. Two levels is the real shape (broker -> app-server -> host).
-    `  TREE="\\$BPID"\n` +
-    `  for k in \\$(pgrep -P "\\$BPID" 2>/dev/null); do\n` +
-    `    TREE="\\$TREE \\$k"\n` +
-    `    for g in \\$(pgrep -P "\\$k" 2>/dev/null); do TREE="\\$TREE \\$g"; done\n` +
-    `  done\n` +
-    `  kill -TERM \\$TREE 2>/dev/null\n` +
-    `  sleep 3\n` +
-    `  kill -KILL \\$TREE 2>/dev/null\n` +
-    `done\n` +
-    `BCR_RUN_EOF\n` +
-    `  : > "$STARTED"\n` +
-    `  nohup sh "$BASE.sh" >/dev/null 2>&1 &\n` +
-    `  disown 2>/dev/null\n` +
-    `fi\n` +
-    `i=0\n` +
-    `until [ -f "$DONE" ] || [ $i -ge 250 ]; do sleep 2; i=$((i+1)); done\n` +
-    `if [ -f "$DONE" ]; then RC=$(cat "$DONE"); echo "BCR_EXIT=$RC"; cat "$OUT"; ` +
-    `[ "$RC" = 0 ] || { echo "BCR_STDERR:"; tail -20 "$ERR"; }; else echo "BCR_PENDING"; fi\n\n` +
-    `The first run detaches codex and waits up to ~8 minutes for it. **If the output is ` +
-    `BCR_PENDING, codex is still working — run the EXACT SAME script again.** It will detect the ` +
-    `existing run and re-attach rather than relaunch (that is what the .started marker is for), so ` +
-    `repeating it is cheap and safe. Keep repeating until you get a BCR_EXIT line. Give up only after ` +
-    `6 consecutive BCR_PENDING results (~50 minutes), and return verdict "error" saying codex hung.\n\n` +
-    `Do NOT read, cat, or paste the handoff yourself — it reaches codex inside the command substitution. ` +
-    `Do NOT add other flags, edit the script between runs, or tail the logs — the main thread is already ` +
-    `watching codex's live progress; extra calls here just re-pay your context.\n\n` +
-    `If the script prints a BCR_ERROR line, return verdict "error" with that line as the summary and ` +
-    `findings [] — never run a blind review without the handoff, and do NOT retry (neither cause is ` +
-    `transient). A BCR_EXIT line with a non-zero code means codex itself failed: return verdict "error" ` +
-    `with the BCR_STDERR text in the summary.\n\n` +
-    `Step 2 — once you have BCR_EXIT=0, everything printed after it is the JSON ` +
-    `payload (because of --json) with verdict, summary, and findings ` +
-    `(each with file, line_start/line_end, severity, confidence 0-1, recommendation). ` +
+    `BCR_FOCUS_EOF\n\n` +
+    `It starts codex detached and waits up to ~8 minutes. **If the output is BCR_PENDING, codex is ` +
+    `still working — run the EXACT SAME command again.** It re-attaches to the running review rather ` +
+    `than starting another, so repeating it is cheap and safe. Keep repeating until you get a BCR_EXIT ` +
+    `line. Give up only after 6 consecutive BCR_PENDING results, and return verdict "error" saying codex hung.\n\n` +
+    `Do NOT read the handoff, change the command between runs, or tail the logs — the main thread is ` +
+    `already watching codex's progress; extra calls here just re-pay your context.\n\n` +
+    `If it prints a BCR_ERROR line, return verdict "error" with that line as the summary and ` +
+    `findings [], and do NOT retry. A BCR_EXIT line with a non-zero code means codex itself failed: ` +
+    `return verdict "error" with the BCR_STDERR text in the summary.\n\n` +
+    `Step 2 — once you have BCR_EXIT=0, everything printed after it is JSON with verdict, summary, and ` +
+    `findings (each with file, line_start/line_end, severity, confidence 0-1, recommendation). ` +
     `Transcribe ALL findings into the schema verbatim from that JSON — do not add, drop, merge, or editorialize. ` +
     `If a finding lacks a line number, use 1. ` +
-    `If the command exits non-zero, prints no parseable JSON, or otherwise fails, return verdict "error", ` +
-    `summary describing exactly what went wrong (include stderr), and findings [] — do NOT fabricate findings or confidence.`
+    `If anything else goes wrong, return verdict "error", ` +
+    `summary describing exactly what went wrong, and findings [] — do NOT fabricate findings or confidence.`
   )
 }
 
 // Findings as labeled text, not JSON.stringify — models read it at least as reliably,
 // and it drops the brace/quote/indent overhead from every fixer prompt.
-function renderFinding(f, n) {
-  return `${n + 1}. [${f.severity}] ${f.title}\n` +
-    `   ${f.file}:${f.line_start}-${f.line_end} — codex confidence ${f.confidence}\n` +
+function renderFinding(f) {
+  const decision = rank(f) === LOW ? 'yours, including leaving the code as it is' : rank(f) === MEDIUM ? 'yours' : 'ask'
+  return `${f.id} [${f.severity}] ${f.title}\n` +
+    `   ${f.file}:${f.line_start}-${f.line_end} — codex confidence ${f.confidence} — decision: ${decision}\n` +
     `   claim: ${f.body}\n` +
     `   recommendation: ${f.recommendation}`
 }
 
-function fixPrompt(file, findings) {
+// The user takes the recommendation nearly every time, so a low-stakes choice is made and reported
+// rather than asked. What stays theirs is anything that is expensive to have got wrong.
+const FIX_RULES =
+  `FIRST read ${arcSkillPath} and apply its address-review-comments method: score each finding on two ` +
+  `independent dimensions — claim-accuracy (is codex's technical observation actually correct?) and ` +
+  `intent-match (does the requested change match what the builder intended, per the handoff?). ` +
+  `Codex's finding is a CLAIM, not truth, and the handoff (${handoffPath}, read it for intent) is CONTEXT, ` +
+  `not truth. Verify both against the real code before scoring. Never fix on a guess.\n\n` +
+  `Then give every finding exactly one action. This list replaces that skill's rules on when to ask:\n` +
+  `- fixed: both scores > 90% and there is one clear fix. Make the edit.\n` +
+  `- decided: both scores > 90%, several fixes are reasonable, the finding says "decision: yours", and ` +
+  `nothing under ASK FIRST applies. Make the edit you would have recommended. Put what you chose and why in ` +
+  `detail, and the main option you passed over in alternative.\n` +
+  `- left-as-is: no edit. Allowed in two cases only. (a) The finding says "including leaving the code as it ` +
+  `is", and the behaviour is intentional, the claim is unproven, or a fix would add more code or state than ` +
+  `the problem is worth. (b) At any severity, a USER DECISION below already covers it: put its id, such as U1, ` +
+  `in settled_by. The builder's own reasoning in the handoff is not a user decision.\n` +
+  `- needs-pick: several fixes are reasonable and the choice is not yours. List the options and your recommendation.\n` +
+  `- intent-check: the claim is right, but the behaviour looks intentional and you may not leave it.\n` +
+  `- unclear: claim-accuracy < 90% and you may not leave it. Say what you could not verify.\n\n` +
+  `ASK FIRST, whatever the severity, when choosing between fixes would decide any of these. Name the one ` +
+  `that applies in ask_first, or none:\n` +
+  `- product: what the product is meant to do: a rule, default, amount or who gets something, the wording of copy or ` +
+  `an email, or a step added to or removed from a flow. Making the code correctly do what the handoff already ` +
+  `says is not a product decision.\n` +
+  `- data: a schema, migration or backfill, or what gets stored, overwritten or deleted.\n` +
+  `- access-or-money: auth, permissions, tenant isolation, secrets or money.\n` +
+  `- hard-to-undo: anything hard to take back once live: sending messages, writing to an outside system, or changing a ` +
+  `public API, event or queue contract.\n\n` +
+  `USER DECISIONS:\n${userDecisions.map(d => `${d.id} ${d.text}`).join('\n') || 'none'}\n\n`
+
+const FIX_LIMITS =
+  `Do NOT run typecheck in any form (pnpm typecheck*, tsc, scripts/typecheck-*), and do NOT run install or ` +
+  `codegen commands (pnpm install, prisma generate): in some repos typecheck reinstalls dependencies and ` +
+  `regenerates clients underneath the running dev app. The orchestrator typechecks once after the loop. Do NOT commit.`
+
+function renderEarlier(earlier) {
+  return earlier.length
+    ? `EARLIER items, already handled this run:\n` +
+      earlier.map(r => `${r.id} ${r.file} ${oneLine(r.title, 200)} — ${r.disposition}: ${oneLine(r.dispositionDetail, 300)}`).join('\n') + '\n\n'
+    : ''
+}
+
+const EARLIER_RULE =
+  `If an EARLIER item was fixed and the bug is still there, that is a duplicate too: do not fix it again, ` +
+  `say in detail why the earlier fix fell short.`
+
+function fixPrompt(file, findings, earlier) {
   return (
     `You are a FIXER handling CODEX review findings on a single file: ${file}\n\n` +
-    `FIRST read ${arcSkillPath} and apply its address-review-comments method: score each finding on two ` +
-    `independent dimensions — claim-accuracy (is codex's technical observation actually correct?) and ` +
-    `intent-match (does the requested change match what the builder intended, per the handoff?). ` +
-    `Act on the matrix: fix ONLY when BOTH > 90% and there is one clear fix; if multiple reasonable fixes ` +
-    `exist -> needs-pick; if claim is right but the behavior was intentional -> intent-check; if claim-accuracy ` +
-    `< 90% -> unclear. Never fix on a guess.\n\n` +
-    `NON-NEGOTIABLE: You MUST read the actual code in ${file} (plus relevant callers/callees) before scoring. ` +
-    `Codex's finding is a CLAIM, not truth. The handoff is CONTEXT, not truth. Verify both against the real code.\n\n` +
-    `The builder's handoff is at ${handoffPath} — Read it for intent context (context only — verify it).\n\n` +
+    FIX_RULES +
+    `Two more actions, because you may edit ONLY ${file} (other fixers are editing other files right now):\n` +
+    `- cross-file: you would use fixed or decided, but the edit needs another file. Edit nothing for that ` +
+    `finding and say in detail exactly what should change in which files. An agent that can edit every file ` +
+    `takes it next, so this is never a reason to ask the user.\n` +
+    `- duplicate: the same bug as another finding below, or as an EARLIER item. Put that id in same_as. When ` +
+    `several findings are one bug, answer the most severe one normally and mark the rest. Use this only when ` +
+    `one fix settles both: findings at the same lines are often different bugs. ${EARLIER_RULE}\n\n` +
     `Codex findings for ${file}:\n${findings.map(renderFinding).join('\n')}\n\n` +
-    `Copy each finding's title into your result verbatim, prefixes included: it is how your result is ` +
-    `matched back to the finding.\n\n` +
-    `For each finding: read code -> score both dimensions -> act. When you fix, make the minimal correct edit ` +
-    `with Edit; you may run eslint/prettier on ${file} only. Do NOT run typecheck in any form (pnpm typecheck*, ` +
-    `tsc, scripts/typecheck-*), and do NOT run install or codegen commands (pnpm install, prisma generate): ` +
-    `fixers run in parallel against a tree other fixers are mid-edit on, and in some repos typecheck ` +
-    `reinstalls dependencies and regenerates clients underneath the running dev app. The orchestrator ` +
-    `typechecks once after the loop. Do NOT commit. Do NOT touch any file other ` +
-    `than ${file}. Return structured output: action per finding, both scores, and a one-line detail (for fixes, ` +
-    `what changed; for HITL, what the human must decide).`
+    renderEarlier(earlier) +
+    `Read ${file} plus the callers and callees that matter, then score, then act. Make the smallest correct ` +
+    `edit; you may run eslint/prettier on ${file} only. ${FIX_LIMITS} Return one result per finding, with its ` +
+    `id, both scores (0-100), and a one-line detail: what changed, or what the human must decide.`
+  )
+}
+
+// Runs alone, after every per-file fixer has finished, so it can edit any file safely.
+function crossFilePrompt(findings, sameRound, earlier) {
+  return (
+    `You are a FIXER handling CODEX review findings whose fix spans several files. A first fixer has read ` +
+    `each one. You may edit any file these fixes need, and nobody else is editing now.\n\n` +
+    FIX_RULES +
+    `One more action:\n- duplicate: the same bug as another finding listed here, or as an EARLIER item. ` +
+    `Put that id in same_as. ${EARLIER_RULE}\n\n` +
+    findings.map(f => `${renderFinding(f)}\n   first fixer: ${oneLine(f.item.detail, 1200)}`).join('\n') + '\n\n' +
+    (sameRound.length
+      ? `OTHER findings this round, already answered. One that is needs-pick, intent-check or unclear is waiting ` +
+        `for the user, so do not make an edit that settles it: if yours would, mark it a duplicate of that one.\n` +
+        sameRound.map(f => `${f.id} [${f.severity}] ${f.file} ${oneLine(f.title, 200)} — ${f.item.action}: ${oneLine(f.item.detail, 300)}`).join('\n') + '\n\n'
+      : '') +
+    renderEarlier(earlier) +
+    `The first fixer's note is a claim too: check it, and check it still holds after the other fixers' edits. ` +
+    `Make the smallest correct edits; you may run eslint/prettier on the files you change. ${FIX_LIMITS} ` +
+    `Return one result per finding, with its id, both scores (0-100), and a one-line detail: what changed and ` +
+    `in which files, or what the human must decide.`
   )
 }
 
@@ -403,12 +424,19 @@ function observerPrompt(reportPath) {
   )
 }
 
+// Two reports of one bug are one member, so a repeat counts as the finding it was merged into.
+function mergedInto(rawId) {
+  const id = rawId.trim()
+  const f = byId.get(id)
+  return f && f.disposition === 'duplicate' ? original(f).id : id
+}
+
 // Confidence is counted from evidence, not taken from the model. Returns null for a class that does
 // not meet the bar to be shown at all: one bug, or bugs that never recurred across runs.
 function classConfidence(c, members) {
   const runs = new Set(members.map(id => id.split('.')[0]))
   if (members.length < 2 || runs.size < 2) return null
-  const eliminated = new Set((c.eliminated || []).filter(id => members.includes(id))).size
+  const eliminated = new Set((c.eliminated || []).map(mergedInto).filter(id => members.includes(id))).size
   // A confirmed sibling must point at code, or it is just a stronger-sounding guess.
   const confirmed = (c.siblings || []).filter(s => s.verdict === 'confirmed' && /\S+:\d+/.test(s.evidence || '')).length
   // One lens can manufacture a pattern out of its own theme, so it alone never reaches high.
@@ -436,7 +464,7 @@ async function observe(runRecords, blocked, allHitl) {
     let hiddenClasses = 0
     const shown = []
     for (const c of out.classes || []) {
-      const members = [...new Set((c.members || []).map(id => id.trim()).filter(id => /^R\d+\.\d+$/.test(id)))]
+      const members = [...new Set((c.members || []).map(mergedInto).filter(id => /^R\d+\.\d+$/.test(id)))]
       const confidence = classConfidence(c, members)
       if (confidence) shown.push({ ...c, members, confidence })
       else hiddenClasses++
@@ -456,34 +484,139 @@ async function observe(runRecords, blocked, allHitl) {
 }
 
 // ---- loop ----------------------------------------------------------------
-const hitlKeys = new Set()   // surfaced to human already — suppress on re-appearance
-const fixedKeys = new Set()  // auto-fixed — if codex re-flags, the fix was insufficient -> escalate
 const allFixed = []
+const allDecided = []  // settled without asking: a choice made, or left as it is. Always reported.
 const allHitl = []
 const runRecords = []  // every finding this run raised, with its ledger id, lens and disposition
+const byId = new Map()
 const blocked = []   // review-runner failures (error verdict / dropped agent) — never silently treated as clean
 let lastVerdict = 'unknown'
 let round = 0
-let dry = 0
+let editsThisRound = 0
+let done = false
 
-while (round < maxRounds && dry < 1 && !blocked.length) {
+const EDITED = ['fixed', 'decided']
+
+// Match results to findings by id. Titles get reworded, and a finding whose result went missing or
+// contradicts itself must not disappear with it. `earlier` is what this fixer was shown: a repeat may
+// only point at something in its own prompt, or a mistyped id would merge two unrelated bugs.
+function take(findings, earlier, out) {
+  const shown = new Set([...findings, ...earlier].map(r => r.id))
+  for (const f of findings) {
+    const answers = ((out && out.results) || []).filter(r => String(r.id).trim() === f.id)
+    f.shown = shown
+    f.item = answers.length === 1 ? answers[0] : {
+      action: 'unclear', claim_accuracy: 0, intent_match: 0,
+      detail: !out ? 'The fixer crashed, so nobody has checked this finding. The file may hold a partial edit.'
+        : !answers.length ? 'The fixer returned no result for this finding, so nobody has checked it.'
+        : `The fixer answered this more than once, so check whether it was edited: ${answers.map(r => `${r.action} (${r.detail})`).join('; ')}`,
+    }
+  }
+}
+
+// The finding a duplicate really refers to, or null if the reference is missing or circular.
+function original(f) {
+  const seen = new Set([f.id])
+  let target = f
+  while (target.item.action === 'duplicate') {
+    const id = String(target.item.same_as || '').trim()
+    if (!target.shown.has(id) || seen.has(id)) return null
+    target = byId.get(id)
+    seen.add(target.id)
+  }
+  return target
+}
+
+function dispose(f, disposition, detail) {
+  f.disposition = disposition
+  f.dispositionDetail = detail
+}
+
+function report(list, f, action, detail, extra) {
+  dispose(f, action, detail)
+  const entry = {
+    file: f.file, title: f.title, severity: f.severity, action, detail, round, ledgerId: f.id,
+    claim_accuracy: f.item.claim_accuracy, intent_match: f.item.intent_match,
+    repeats: f.repeats.map(r => r.id), ...extra,
+  }
+  list.push(entry)
+  return entry
+}
+
+function settle(fresh) {
+  for (const f of fresh) {
+    if (f.item.action !== 'duplicate') continue
+    const target = original(f)
+    if (!target) {
+      report(allHitl, f, 'unclear', `The fixer called this a repeat but did not say of what, so nobody has checked it. ${f.item.detail}`)
+      continue
+    }
+    if (target.round === round) {
+      target.repeats.push(f)
+      dispose(f, 'duplicate', `Same bug as ${target.id}.`)
+      continue
+    }
+    // Raised again after an earlier round dealt with it. One failed fix is the point to stop
+    // patching and look; something the user already has is not worth raising twice.
+    const fixFailed = EDITED.includes(target.disposition)
+    const worseThanThought = target.disposition === 'left-as-is' && !target.settledByUser && rank(f) > LOW
+    if ((fixFailed || worseThanThought) && !target.escalation) {
+      target.escalation = report(allHitl, f, 'unclear', fixFailed
+        ? `Raised again after ${target.id} was fixed in round ${target.round}, so that fix fell short: ${f.item.detail}`
+        : `Left as it is in round ${target.round} (${target.id}), then raised again as ${f.severity}: ${f.item.detail}`)
+    } else {
+      dispose(f, 'duplicate', `Same bug as ${target.id}, already handled.`)
+      const open = target.escalation
+      if (open) open.repeats.push(f.id)
+      if (open && rank(f) > rank(open)) {
+        open.severity = f.severity
+        open.detail += ` Also reported as ${f.severity}: ${f.item.detail}`
+      }
+    }
+  }
+
+  for (const f of fresh) {
+    if (f.disposition) continue
+    const { action, detail, alternative } = f.item
+    const settledBy = userDecisions.find(d => d.id === String(f.item.settled_by || '').trim())
+    if (EDITED.includes(action)) editsThisRound++
+    // The fixer is told what it may settle. This checks its answer against that, using the most
+    // severe report of the bug, since a repeat can be rated higher than the one that was answered.
+    // It cannot tell whether the fixer named the right ask_first category, only that it named one.
+    const worst = Math.max(...[f, ...f.repeats].map(rank))
+    const mayDecide = worst <= MEDIUM && f.item.ask_first === 'none' && f.item.claim_accuracy > 90 && f.item.intent_match > 90
+    if (action === 'fixed') report(allFixed, f, action, detail)
+    else if (action === 'decided' && mayDecide) report(allDecided, f, action, detail, { alternative })
+    else if (action === 'decided') {
+      report(allHitl, f, 'needs-pick', `Already applied, but this was yours to pick. ${detail}` + (alternative ? ` Instead of: ${alternative}` : ''))
+    } else if (action === 'left-as-is' && (worst === LOW || settledBy)) {
+      f.settledByUser = !!settledBy
+      report(allDecided, f, action, detail, settledBy && { settled_by: settledBy.text })
+    } else if (action === 'left-as-is') report(allHitl, f, 'intent-check', detail)
+    else if (action === 'cross-file') report(allHitl, f, 'needs-pick', detail)
+    else report(allHitl, f, action, detail)
+  }
+}
+
+while (round < maxRounds && !done && !blocked.length) {
   round++
-  // Build the "already adjudicated" ledger from everything surfaced to the human so far
-  // (needs-pick / intent-check / unclear/rejected) and feed it into codex's focus this round
-  // so it doesn't re-raise the same topics. Fixed items are intentionally NOT here — we still
-  // want codex to re-check that fixes held (a re-flag of a fix escalates below).
-  const suppress = allHitl.map(h => ({
-    file: oneLine(h.file, 200) || 'UNKNOWN',
-    title: oneLine(h.title, 200) || '(untitled)',
-    disposition: h.action || 'deferred',
-    reason: oneLine(h.detail, 200),
-  }))
-  log(`Round ${round}: ${lenses.length} codex lens review(s) over the ${scope}` +
-    (suppress.length ? ` — suppressing ${suppress.length} already-adjudicated item(s)` : ''))
+  editsThisRound = 0
+  const brief = d => ({
+    file: oneLine(d.file, 200) || 'UNKNOWN',
+    title: oneLine(d.title, 200) || '(untitled)',
+    disposition: d.action,
+    reason: oneLine(d.detail, 200),
+  })
+  // Fixed items are intentionally in none of these lists — codex should still re-check that fixes held.
+  const settled = [...allHitl, ...allDecided.filter(d => d.settled_by)].map(brief)
+  const left = allDecided.filter(d => d.action === 'left-as-is' && !d.settled_by).map(brief)
+  const chosen = allDecided.filter(d => d.action === 'decided').map(brief)
+  log(`Round ${round}: ${lenses.length} codex lens review(s) over the ${scope} on ${codexModel} at ${codexEffort} effort` +
+    (settled.length + left.length ? ` — suppressing ${settled.length + left.length} already-adjudicated item(s)` : ''))
 
   const reviews = (await parallel(
     lenses.map((lens, i) => () =>
-      agent(reviewPrompt(lens, i, suppress, round), { label: `review:lens${i + 1}`, phase: 'Review', schema: FINDINGS_SCHEMA, model: runnerModel })
+      agent(reviewPrompt(lens, i, settled, left, chosen, round), { label: `review:lens${i + 1}`, phase: 'Review', schema: FINDINGS_SCHEMA, model: runnerModel })
         .then(r => (r ? { ...r, lens: i + 1 } : r))
     )
   )).filter(Boolean)
@@ -512,78 +645,47 @@ while (round < maxRounds && dry < 1 && !blocked.length) {
     ? 'needs-attention'
     : (healthy.length && healthy.every(r => r.verdict === 'approve') ? 'approve' : 'unknown')
 
-  // dedup within round, then classify against history
-  const roundKeys = new Set()
-  const fresh = []
-  for (const r of healthy) {
-    for (const f of (r.findings || [])) {
-      const k = findingKey(f)
-      if (roundKeys.has(k)) continue
-      roundKeys.add(k)
-      if (hitlKeys.has(k)) continue                 // human already owns it
-      const record = { ...f, lens: r.lens, round, id: `R${runNumber || 0}.${runRecords.length + 1}` }
-      runRecords.push(record)
-      if (fixedKeys.has(k)) {                        // fix didn't satisfy codex -> escalate, don't re-fix
-        const detail = `Re-flagged after an auto-fix in an earlier round — the fix did not satisfy codex. Needs your eyes. Codex says: ${f.recommendation || f.body}`
-        record.disposition = 'unclear'
-        record.dispositionDetail = detail
-        allHitl.push({ file: f.file, title: f.title, action: 'unclear', claim_accuracy: 0, intent_match: 0, round, ledgerId: record.id, detail })
-        hitlKeys.add(k)
-        continue
-      }
-      fresh.push(record)
-    }
+  // Every fixer sees everything earlier rounds raised, not just its own file's: a fix can fall short in a
+  // file it never touched, and a repeat nobody recognises gets patched a second time.
+  const earlier = runRecords.filter(r => r.disposition !== 'duplicate')
+  const fresh = healthy.flatMap(r => (r.findings || []).map(f => ({ ...f, file: (f.file || 'UNKNOWN').trim(), lens: r.lens, round, repeats: [] })))
+  for (const f of fresh) {
+    f.id = `R${runNumber || 0}.${runRecords.length + 1}`
+    runRecords.push(f)
+    byId.set(f.id, f)
   }
 
   if (!fresh.length) {
-    dry++
+    done = true
     log(`Round ${round}: no fresh findings (verdict=${lastVerdict}).`)
     continue
   }
-  log(`Round ${round}: ${fresh.length} fresh finding(s).`)
+  log(`Round ${round}: ${fresh.length} finding(s).`)
 
-  // one fixer per file -> no two agents edit the same file (parallel-safe)
-  const byFile = {}
-  for (const f of fresh) {
-    const key = (f.file || 'UNKNOWN').trim()
-    ;(byFile[key] = byFile[key] || []).push(f)
-  }
-  const groups = Object.keys(byFile).map(file => ({ file, findings: byFile[file] }))
+  // one fixer per file -> no two agents edit the same file (parallel-safe), and every report of one
+  // bug in a file reaches the same reader, who can tell a repeat from a neighbour.
+  const files = [...new Set(fresh.map(f => f.file))]
+  const inFile = file => fresh.filter(f => f.file === file)
+  const outs = await parallel(files.map(file => () =>
+    agent(fixPrompt(file, inFile(file), earlier),
+      { label: `fix:${file}`, phase: 'Fix', schema: FIX_SCHEMA, model: fixerModel })
+  ))
+  files.forEach((file, i) => take(inFile(file), earlier, outs[i]))
 
-  const fixResults = (await parallel(
-    groups.map((g) => () =>
-      agent(fixPrompt(g.file, g.findings), { label: `fix:${g.file}`, phase: 'Fix', schema: FIX_SCHEMA, model: fixerModel })
-    )
-  )).filter(Boolean)
-
-  let fixedThisRound = 0
-  for (const r of fixResults) {
-    for (const item of (r.results || [])) {
-      const rec = { ...item, file: r.file, round }
-      const sources = (byFile[r.file] || [])
-        .filter(f => (f.title || '').trim().toLowerCase() === (item.title || '').trim().toLowerCase())
-      for (const f of sources) {
-        f.disposition = item.action
-        f.dispositionDetail = item.detail
-      }
-      if (item.action === 'fixed') {
-        allFixed.push(rec)
-        fixedThisRound++
-        // mark its source finding(s) as fixed so re-appearance escalates
-        for (const f of sources) fixedKeys.add(findingKey(f))
-      } else {
-        if (sources.length) rec.ledgerId = sources[0].id
-        allHitl.push(rec)
-        for (const f of sources) hitlKeys.add(findingKey(f))
-      }
-    }
+  const spanning = fresh.filter(f => f.item.action === 'cross-file')
+  if (spanning.length) {
+    const answered = fresh.filter(f => !spanning.includes(f) && f.item.action !== 'duplicate')
+    const [out] = await parallel([() =>
+      agent(crossFilePrompt(spanning, answered, earlier), { label: 'fix:cross-file', phase: 'Fix', schema: FIX_SCHEMA, model: fixerModel })])
+    take(spanning, [...answered, ...earlier], out)
   }
 
-  log(`Round ${round}: ${fixedThisRound} auto-fixed, ${allHitl.length} total HITL so far.`)
-  if (!fixedThisRound) {
-    // nothing confidently fixable this round — re-reviewing won't change anything
-    dry++
-    log(`Round ${round}: remaining findings are all HITL. Stopping the auto-loop.`)
+  settle(fresh)
+  log(`Round ${round}: ${editsThisRound} edit(s) made, ${allDecided.length} settled without asking and ${allHitl.length} for you so far.`)
+  if (!editsThisRound) {
+    // nothing changed this round — re-reviewing the same code won't change anything
+    done = true
+    log(`Round ${round}: nothing left to fix without you. Stopping the auto-loop.`)
   }
 }
 
@@ -593,18 +695,23 @@ const observerNote =
   observer.status === 'disabled' ? ' Observer off: no runNumber, so this run was not recorded.' :
   ['failed', 'ledger-failed'].includes(observer.status) ? ` Observer did not complete (${observer.status}); the review result is unaffected.` :
   ''
+const repeats = runRecords.filter(f => f.disposition === 'duplicate').length
+const unreviewedEdits = editsThisRound > 0
 
 return {
   rounds: round,
   finalVerdict: blocked.length ? 'blocked' : lastVerdict,
   fixed: allFixed,
+  decided: allDecided,
   hitl: allHitl,
   blocked,
   observer,
   note:
     (blocked.length ? `⚠ BLOCKED: ${blocked.length} review-runner failure(s) — coverage is incomplete, do NOT trust this as clean. Investigate before relying on results. ` : '') +
     `${allFixed.length} finding(s) auto-fixed across ${round} round(s); ` +
-    `${allHitl.length} need your decision (HITL). Final codex verdict: ${blocked.length ? 'blocked' : lastVerdict}.` +
-    (round >= maxRounds ? ` (Hit maxRounds=${maxRounds} cap.)` : '') +
+    `${allDecided.length} settled without asking; ${allHitl.length} need your decision (HITL)` +
+    (repeats ? `; ${repeats} repeat(s) merged` : '') +
+    `. Final codex verdict: ${blocked.length ? 'blocked' : lastVerdict}.` +
+    (unreviewedEdits ? ` The last round made ${editsThisRound} edit(s) that no reviewer has seen` + (round >= maxRounds ? ` (hit maxRounds=${maxRounds}).` : '.') : '') +
     observerNote,
 }
